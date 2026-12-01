@@ -53,6 +53,7 @@
 </div>
 <div class="row">
   <button id="camStart">Start camera</button>
+  <button id="camFlip" disabled>Switch to front camera</button>
   <span id="camState" class="pill">Camera: off</span>
 </div>
 
@@ -78,8 +79,12 @@
   <span id="thrVal" class="pill">25</span>
 </div>
 <div class="row">
-  <label for="boxSize">Box size</label>
-  <input id="boxSize" type="range" min="4" max="30" value="10">
+  <label for="boxW">Box width</label>
+  <input id="boxW" type="range" min="10" max="100" value="70">
+</div>
+<div class="row">
+  <label for="boxH">Box height</label>
+  <input id="boxH" type="range" min="3" max="40" value="12">
 </div>
 
 <details>
@@ -124,7 +129,7 @@ function log(msg) {
 })();
 
 // ---------------------------------------------------------------- settings (kept on this phone)
-const SAVE = ["beltLen", "markers", "thr", "boxSize"];
+const SAVE = ["beltLen", "markers", "thr", "boxW", "boxH"];
 for (const k of SAVE) {
   try { const v = localStorage.getItem("msp_" + k); if (v !== null) $(k).value = v; } catch (e) {}
   $(k).addEventListener("change", () => { try { localStorage.setItem("msp_" + k, $(k).value); } catch (e) {} });
@@ -190,22 +195,31 @@ let baseline = null, above = false, lastPass = null, periods = [], speed = 0, la
 const hist = [];                         // recent brightness for the graph
 let wakeLock = null;
 
-$("camStart").onclick = async () => {
+let facing = "environment";             // "environment" = back camera, "user" = front camera
+let running = false;
+async function startCamera() {
   try {
+    if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: "environment" }, frameRate: { ideal: 60 }, width: { ideal: 640 }, height: { ideal: 480 } }
+      video: { facingMode: { ideal: facing }, frameRate: { ideal: 60 }, width: { ideal: 640 }, height: { ideal: 480 } }
     });
     video.srcObject = stream; await video.play();
     const s = stream.getVideoTracks()[0].getSettings();
-    $("camState").textContent = `Camera: ${s.width}×${s.height} @ ${Math.round(s.frameRate || 0)} fps`;
+    const which = facing === "user" ? "front" : "back";
+    $("camState").textContent = `Camera (${which}): ${s.width}×${s.height} @ ${Math.round(s.frameRate || 0)} fps`;
     $("camState").className = "pill on";
-    log(`camera ${s.width}x${s.height} ${s.frameRate} fps`);
-    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}   // keep the phone awake
+    $("camFlip").textContent = facing === "user" ? "Switch to back camera" : "Switch to front camera";
+    $("camFlip").disabled = false;
+    log(`${which} camera ${s.width}x${s.height} ${s.frameRate} fps`);
+    baseline = null; lastPass = null; periods = []; above = false;   // new picture: start counting again
+    try { if (!wakeLock || wakeLock.released) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
     $("camStart").disabled = true;
-    nextFrame();
+    if (!running) { running = true; nextFrame(); }
   } catch (e) { $("camState").textContent = "Camera: " + e.message; $("camState").className = "pill bad"; }
-};
+}
+$("camStart").onclick = startCamera;
+$("camFlip").onclick = () => { facing = facing === "user" ? "environment" : "user"; startCamera(); };
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState === "visible" && video.srcObject && (!wakeLock || wakeLock.released)) {
     try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
@@ -229,12 +243,15 @@ function frame(tMs) {
   const W = video.videoWidth, H = video.videoHeight;
   if (!W) return;
   overlay.width = W; overlay.height = H;
-  const side = Math.round(Math.min(W, H) * $("boxSize").value / 100);
-  const bx = Math.max(0, Math.min(W - side, Math.round(box.x * W - side / 2)));
-  const by = Math.max(0, Math.min(H - side, Math.round(box.y * H - side / 2)));
-  work.width = side; work.height = side;
-  wctx.drawImage(video, bx, by, side, side, 0, 0, side, side);
-  const px = wctx.getImageData(0, 0, side, side).data;
+  // wide, flat box: lies along the tape (tape across the belt), so the whole strip lights it up at once
+  const bw = Math.max(8, Math.round(W * $("boxW").value / 100));
+  const bh = Math.max(4, Math.round(H * $("boxH").value / 100));
+  const bx = Math.max(0, Math.min(W - bw, Math.round(box.x * W - bw / 2)));
+  const by = Math.max(0, Math.min(H - bh, Math.round(box.y * H - bh / 2)));
+  const sw = Math.min(bw, 160), sh = Math.max(2, Math.round(bh * sw / bw));     // shrink: fast on any phone
+  work.width = sw; work.height = sh;
+  wctx.drawImage(video, bx, by, bw, bh, 0, 0, sw, sh);
+  const px = wctx.getImageData(0, 0, sw, sh).data;
   let sum = 0;
   for (let i = 0; i < px.length; i += 4) sum += 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
   const lum = sum / (px.length / 4);
@@ -255,7 +272,7 @@ function frame(tMs) {
   octx.clearRect(0, 0, W, H);
   octx.lineWidth = Math.max(2, W / 200);
   octx.strokeStyle = above ? "#3cc47c" : "#3fa7ff";
-  octx.strokeRect(bx, by, side, side);
+  octx.strokeRect(bx, by, bw, bh);
   hist.push({ d: diff, a: above }); if (hist.length > 240) hist.shift();
   drawGraph(thr);
   show();
