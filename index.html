@@ -1,0 +1,305 @@
+<!doctype html>
+<!--
+  MSP treadmill speed: the phone camera measures the belt speed and sends it to the Pi over Bluetooth.
+  How: one strip of white tape across the treadmill belt. The camera watches a small box on the belt;
+  each time the tape passes, the box gets brighter. Time between two passes = time for one belt loop,
+  so speed = belt loop length / time.
+  Needs: Chrome on Android (Web Bluetooth), page opened over https:// (e.g. GitHub Pages).
+  Pi side: rpi/bt_speed_receiver.py (Bluetooth name MSP-Pi). Guide: docs/treadmill_speed_bluetooth.md
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MSP Treadmill Speed</title>
+<style>
+  :root { --bg:#0f1419; --panel:#1a2129; --tile:#2b3746; --text:#eef2f6; --dim:#8b98a7;
+          --accent:#3fa7ff; --ok:#3cc47c; --bad:#e5534b; --warn:#e0a030; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.35 system-ui, sans-serif;
+         padding:12px 16px 24px; }
+  h1 { font-size:20px; margin:0 0 10px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+  button { background:var(--tile); color:var(--text); border:0; border-radius:10px; padding:12px 16px;
+           font-size:16px; font-weight:600; }
+  button.primary { background:var(--accent); color:#00121f; }
+  button:disabled { opacity:.45; }
+  .pill { padding:4px 10px; border-radius:999px; font-size:14px; background:var(--panel); color:var(--dim); }
+  .pill.on { color:#00140a; background:var(--ok); }
+  .pill.bad { color:#fff; background:var(--bad); }
+  #big { font-size:64px; font-weight:800; text-align:center; margin:6px 0 0; font-variant-numeric:tabular-nums; }
+  #bigsub { text-align:center; color:var(--dim); margin-bottom:8px; min-height:1.3em; }
+  .cam { position:relative; width:100%; background:#000; border-radius:12px; overflow:hidden; touch-action:none; }
+  .cam video, .cam canvas { width:100%; display:block; }
+  .cam canvas#overlay { position:absolute; inset:0; height:100%; }
+  #graph { width:100%; height:70px; background:var(--panel); border-radius:10px; margin-top:8px; }
+  label { color:var(--dim); font-size:14px; }
+  input[type=number] { width:90px; font-size:16px; padding:8px; border-radius:8px; border:0;
+                       background:var(--panel); color:var(--text); }
+  input[type=range] { flex:1; min-width:140px; }
+  details { background:var(--panel); border-radius:12px; padding:10px 12px; margin-top:12px; }
+  summary { font-weight:600; }
+  .hint { color:var(--dim); font-size:14px; }
+  #log { font:12px/1.3 ui-monospace, monospace; color:var(--dim); white-space:pre-wrap; max-height:120px; overflow:auto; }
+</style>
+</head>
+<body>
+<h1>Treadmill speed → MSP Pi</h1>
+<div id="check" class="hint" style="display:none;background:#e5534b;color:#fff;border-radius:10px;padding:10px 12px;margin-bottom:8px"></div>
+
+<div class="row">
+  <button id="btConnect" class="primary">Connect to Pi</button>
+  <span id="btState" class="pill">Bluetooth: not connected</span>
+</div>
+<div class="row">
+  <button id="camStart">Start camera</button>
+  <span id="camState" class="pill">Camera: off</span>
+</div>
+
+<div id="big">–.–</div>
+<div id="bigsub">km/h</div>
+
+<div class="cam" id="camBox">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div class="hint">Tap the picture where the tape passes: the box moves there.</div>
+<canvas id="graph"></canvas>
+
+<div class="row">
+  <label for="beltLen">Belt loop length (m)</label>
+  <input id="beltLen" type="number" step="0.01" min="0.5" max="10" value="3.00">
+  <label for="markers">Tapes on belt</label>
+  <input id="markers" type="number" step="1" min="1" max="4" value="1">
+</div>
+<div class="row">
+  <label for="thr">Sensitivity</label>
+  <input id="thr" type="range" min="5" max="80" value="25">
+  <span id="thrVal" class="pill">25</span>
+</div>
+<div class="row">
+  <label for="boxSize">Box size</label>
+  <input id="boxSize" type="range" min="4" max="30" value="10">
+</div>
+
+<details>
+  <summary>Test without treadmill (manual speed)</summary>
+  <div class="row">
+    <input id="manualOn" type="checkbox"><label for="manualOn">Send this speed instead of the camera</label>
+  </div>
+  <div class="row">
+    <input id="manual" type="range" min="0" max="16" step="0.5" value="5">
+    <span id="manualVal" class="pill">5.0 km/h</span>
+  </div>
+</details>
+
+<details>
+  <summary>Log</summary>
+  <div id="log"></div>
+</details>
+
+<script>
+"use strict";
+const SERVICE = "4d535001-7370-6565-642d-6d7370000001";
+const SPEED   = "4d535002-7370-6565-642d-6d7370000001";
+const MAX_KMH = 25;
+const $ = id => document.getElementById(id);
+const logBox = $("log");
+function log(msg) {
+  const t = new Date().toTimeString().slice(0, 8);
+  logBox.textContent = `${t}  ${msg}\n` + logBox.textContent.slice(0, 4000);
+}
+
+// ---------------------------------------------------------------- can this phone/browser do it?
+(() => {
+  const problems = [];
+  if (!window.isSecureContext)
+    problems.push(`This page was opened as "${location.protocol}//…". Camera and Bluetooth only work when it is opened from an https:// address (e.g. GitHub Pages), not as a file or http.`);
+  if (!navigator.bluetooth)
+    problems.push(/iPhone|iPad/.test(navigator.userAgent)
+      ? "iPhone: Safari and Chrome have no Bluetooth for web pages. Install the free Bluefy browser and open this address in it."
+      : "This browser has no Web Bluetooth. Open the page in Google Chrome (Android), not Samsung Internet / Firefox / an in-app browser (WhatsApp, Gmail…).");
+  if (!navigator.mediaDevices?.getUserMedia) problems.push("No camera access in this browser.");
+  if (problems.length) { const c = $("check"); c.innerHTML = problems.map(p => "⚠ " + p).join("<br><br>"); c.style.display = "block"; }
+})();
+
+// ---------------------------------------------------------------- settings (kept on this phone)
+const SAVE = ["beltLen", "markers", "thr", "boxSize"];
+for (const k of SAVE) {
+  try { const v = localStorage.getItem("msp_" + k); if (v !== null) $(k).value = v; } catch (e) {}
+  $(k).addEventListener("change", () => { try { localStorage.setItem("msp_" + k, $(k).value); } catch (e) {} });
+}
+$("thrVal").textContent = $("thr").value;
+$("thr").addEventListener("input", () => $("thrVal").textContent = $("thr").value);
+$("manual").addEventListener("input", () => $("manualVal").textContent = (+$("manual").value).toFixed(1) + " km/h");
+
+// ---------------------------------------------------------------- Bluetooth
+let chr = null, device = null, sending = false, lastSent = null, lastSentAt = 0;
+function setBt(text, cls) { const p = $("btState"); p.textContent = "Bluetooth: " + text; p.className = "pill " + (cls || ""); }
+
+$("btConnect").onclick = async () => {
+  if (!navigator.bluetooth) {
+    setBt("not available in this browser", "bad");
+    log("Web Bluetooth missing: use Chrome on Android (iPhone: the Bluefy browser), page on https://");
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener("gattserverdisconnected", onDisconnect);
+    await connect();
+  } catch (e) { setBt("not connected", "bad"); log("connect: " + e.message); }
+};
+async function connect() {
+  setBt("connecting…");
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SERVICE);
+  chr = await svc.getCharacteristic(SPEED);
+  setBt("connected to " + (device.name || "Pi"), "on");
+  log("connected to " + (device.name || device.id));
+  lastSent = null;
+}
+async function onDisconnect() {
+  chr = null; setBt("lost, reconnecting…", "bad"); log("disconnected");
+  for (let i = 0; i < 20 && device && !device.gatt.connected; i++) {
+    await new Promise(r => setTimeout(r, 2000));
+    try { await connect(); return; } catch (e) { log("reconnect: " + e.message); }
+  }
+  setBt("not connected", "bad");
+}
+// send when the speed changes by >= 0.1 km/h, and at least every second (the Pi pauses after 10 s silence)
+async function send(kmh) {
+  if (!chr || sending) return;
+  const now = performance.now();
+  if (lastSent !== null && Math.abs(kmh - lastSent) < 0.1 && now - lastSentAt < 1000) return;
+  sending = true;
+  try {
+    const data = new TextEncoder().encode(kmh.toFixed(2));
+    if (chr.writeValueWithoutResponse) await chr.writeValueWithoutResponse(data);
+    else await chr.writeValue(data);
+    lastSent = kmh; lastSentAt = now;
+  } catch (e) { log("send: " + e.message); }
+  sending = false;
+}
+
+// ---------------------------------------------------------------- camera + belt tape detection
+const video = $("video"), overlay = $("overlay"), octx = overlay.getContext("2d");
+const work = document.createElement("canvas"), wctx = work.getContext("2d", { willReadFrequently: true });
+const graph = $("graph"), gctx = graph.getContext("2d");
+let box = { x: 0.5, y: 0.5 };          // box centre, 0..1 of the picture
+let baseline = null, above = false, lastPass = null, periods = [], speed = 0, lastFrameT = 0;
+const hist = [];                         // recent brightness for the graph
+let wakeLock = null;
+
+$("camStart").onclick = async () => {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: "environment" }, frameRate: { ideal: 60 }, width: { ideal: 640 }, height: { ideal: 480 } }
+    });
+    video.srcObject = stream; await video.play();
+    const s = stream.getVideoTracks()[0].getSettings();
+    $("camState").textContent = `Camera: ${s.width}×${s.height} @ ${Math.round(s.frameRate || 0)} fps`;
+    $("camState").className = "pill on";
+    log(`camera ${s.width}x${s.height} ${s.frameRate} fps`);
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}   // keep the phone awake
+    $("camStart").disabled = true;
+    nextFrame();
+  } catch (e) { $("camState").textContent = "Camera: " + e.message; $("camState").className = "pill bad"; }
+};
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible" && video.srcObject && (!wakeLock || wakeLock.released)) {
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+});
+
+$("camBox").addEventListener("pointerdown", e => {
+  const r = overlay.getBoundingClientRect();
+  box = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  baseline = null; lastPass = null; periods = [];
+});
+
+function nextFrame() {
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback((now, meta) => { frame(meta.mediaTime * 1000); nextFrame(); });
+  else requestAnimationFrame(t => { frame(t); nextFrame(); });
+}
+
+function frame(tMs) {
+  if (tMs === lastFrameT) return;
+  lastFrameT = tMs;
+  const W = video.videoWidth, H = video.videoHeight;
+  if (!W) return;
+  overlay.width = W; overlay.height = H;
+  const side = Math.round(Math.min(W, H) * $("boxSize").value / 100);
+  const bx = Math.max(0, Math.min(W - side, Math.round(box.x * W - side / 2)));
+  const by = Math.max(0, Math.min(H - side, Math.round(box.y * H - side / 2)));
+  work.width = side; work.height = side;
+  wctx.drawImage(video, bx, by, side, side, 0, 0, side, side);
+  const px = wctx.getImageData(0, 0, side, side).data;
+  let sum = 0;
+  for (let i = 0; i < px.length; i += 4) sum += 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  const lum = sum / (px.length / 4);
+
+  // baseline = belt without tape: follows slowly, and only while the tape is not in the box
+  if (baseline === null) baseline = lum;
+  const thr = +$("thr").value;
+  const diff = lum - baseline;
+  if (!above && diff > thr) { above = true; pass(tMs); }
+  else if (above && diff < thr * 0.5) above = false;
+  if (!above) baseline += (lum - baseline) * 0.05;
+
+  // nothing passed for a long time -> belt stopped
+  const pMed = median(periods);
+  if (lastPass !== null && tMs - lastPass > Math.max(4000, 3 * (pMed || 0))) { speed = 0; periods = []; lastPass = null; }
+
+  // draw box + graph
+  octx.clearRect(0, 0, W, H);
+  octx.lineWidth = Math.max(2, W / 200);
+  octx.strokeStyle = above ? "#3cc47c" : "#3fa7ff";
+  octx.strokeRect(bx, by, side, side);
+  hist.push({ d: diff, a: above }); if (hist.length > 240) hist.shift();
+  drawGraph(thr);
+  show();
+}
+
+function pass(tMs) {
+  const loop = +$("beltLen").value / Math.max(1, +$("markers").value);    // metres between two tapes
+  if (lastPass !== null) {
+    const p = tMs - lastPass;
+    const minP = loop / (MAX_KMH / 3.6) * 1000;                          // faster than 25 km/h = noise
+    if (p < minP) return;
+    periods.push(p); if (periods.length > 3) periods.shift();
+    speed = loop / (median(periods) / 1000) * 3.6;
+  }
+  lastPass = tMs;
+}
+
+function median(a) {
+  if (!a.length) return 0;
+  const s = [...a].sort((x, y) => x - y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+function show() {
+  const manual = $("manualOn").checked;
+  const v = manual ? +$("manual").value : speed;
+  $("big").textContent = v.toFixed(1);
+  $("bigsub").textContent = manual ? "km/h (manual test)" :
+    (lastPass === null ? "km/h · waiting for the tape" : (periods.length ? "km/h" : "km/h · first pass seen"));
+  send(Math.min(MAX_KMH, v));
+}
+// manual mode also works without the camera
+setInterval(() => { if ($("manualOn").checked && !video.srcObject) show(); }, 250);
+
+function drawGraph(thr) {
+  const w = graph.width = graph.clientWidth * devicePixelRatio, h = graph.height = graph.clientHeight * devicePixelRatio;
+  const max = Math.max(thr * 2, ...hist.map(p => Math.abs(p.d)));
+  const y = d => h / 2 - d / max * (h / 2 - 4);
+  gctx.strokeStyle = "#e0a030"; gctx.setLineDash([6, 6]); gctx.beginPath();
+  gctx.moveTo(0, y(thr)); gctx.lineTo(w, y(thr)); gctx.stroke(); gctx.setLineDash([]);
+  gctx.strokeStyle = "#3fa7ff"; gctx.lineWidth = 2 * devicePixelRatio; gctx.beginPath();
+  hist.forEach((p, i) => { const x = i / 239 * w; i ? gctx.lineTo(x, y(p.d)) : gctx.moveTo(x, y(p.d)); });
+  gctx.stroke();
+}
+</script>
+</body>
+</html>
