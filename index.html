@@ -53,6 +53,7 @@
 </div>
 <div class="row">
   <button id="camStart">Start camera</button>
+  <button id="camStop" disabled>Stop camera</button>
   <button id="camFlip" disabled>Switch to front camera</button>
   <span id="camState" class="pill">Camera: off</span>
 </div>
@@ -215,10 +216,24 @@ async function startCamera() {
     baseline = null; lastPass = null; periods = []; above = false;   // new picture: start counting again
     try { if (!wakeLock || wakeLock.released) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
     $("camStart").disabled = true;
+    $("camStop").disabled = false;
     if (!running) { running = true; nextFrame(); }
   } catch (e) { $("camState").textContent = "Camera: " + e.message; $("camState").className = "pill bad"; }
 }
+function stopCamera() {
+  running = false;
+  if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  try { if (wakeLock && !wakeLock.released) wakeLock.release(); } catch (e) {}
+  speed = 0; baseline = null; lastPass = null; periods = []; above = false;
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  $("camState").textContent = "Camera: off"; $("camState").className = "pill";
+  $("camStart").disabled = false; $("camStop").disabled = true; $("camFlip").disabled = true;
+  log("camera stopped -> 0 km/h sent (video pauses)");
+  lastSent = null; show();                           // tells the Pi 0 km/h right away
+}
 $("camStart").onclick = startCamera;
+$("camStop").onclick = stopCamera;
 $("camFlip").onclick = () => { facing = facing === "user" ? "environment" : "user"; startCamera(); };
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState === "visible" && video.srcObject && (!wakeLock || wakeLock.released)) {
@@ -233,8 +248,9 @@ $("camBox").addEventListener("pointerdown", e => {
 });
 
 function nextFrame() {
-  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback((now, meta) => { frame(meta.mediaTime * 1000); nextFrame(); });
-  else requestAnimationFrame(t => { frame(t); nextFrame(); });
+  if (!running) return;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback((now, meta) => { if (!running) return; frame(meta.mediaTime * 1000); nextFrame(); });
+  else requestAnimationFrame(t => { if (!running) return; frame(t); nextFrame(); });
 }
 
 function frame(tMs) {
@@ -305,7 +321,12 @@ function show() {
   send(Math.min(MAX_KMH, v));
 }
 // manual mode also works without the camera
-setInterval(() => { if ($("manualOn").checked && !video.srcObject) show(); }, 250);
+// camera off: keep telling the Pi "0" (stopped) every second, or the manual test speed if ticked
+setInterval(() => {
+  if (video.srcObject) return;
+  if ($("manualOn").checked) show();
+  else { $("big").textContent = "0.0"; $("bigsub").textContent = "km/h · camera off"; send(0); }
+}, 250);
 
 function drawGraph(thr) {
   const w = graph.width = graph.clientWidth * devicePixelRatio, h = graph.height = graph.clientHeight * devicePixelRatio;
